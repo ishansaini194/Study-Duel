@@ -1,14 +1,106 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#101411" />
-    <meta name="description" content="A private study competition for two." />
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="theme-color" content="#101510">
+    <meta name="description" content="A private study competition for two">
     <title>Study Duel</title>
-  </head>
-  <body>
-    <div id="root"></div>
-    <script type="module" src="/src/main.jsx"></script>
-  </body>
+    <link rel="icon" type="image/svg+xml" href="./icon.svg">
+    <link rel="stylesheet" href="./style.css">
+    <link rel="manifest" href="./manifest.webmanifest">
+</head>
+
+<body>
+    <main class="app">
+        <header class="topbar">
+            <div class="mark">✳</div>
+            <div>
+                <div class="brand">STUDY DUEL</div>
+                <div class="tagline">A little competition. A lot of progress.</div>
+            </div><span class="local-pill">LOCAL VERSION</span>
+        </header>
+        <section>
+            <div class="heading">
+                <div>
+                    <p class="eyebrow">TODAY</p>
+                    <h1>Scoreboard</h1>
+                </div><span class="date" id="today-label"></span>
+            </div>
+            <div class="score-grid">
+                <article class="player you">
+                    <div class="player-top"><span class="avatar">Y</span>
+                        <div><b>You</b><small>Your study time</small></div><em>YOU</em>
+                    </div>
+                    <div class="player-time" id="your-total">00:00:00</div>
+                    <div class="track"><i id="your-progress"></i></div>
+                    <div class="foot"><span id="your-target-copy">0 of 8 hours</span><span id="your-milestone">0%</span>
+                    </div>
+                </article>
+                <article class="player her">
+                    <div class="player-top"><span class="avatar">R</span>
+                        <div><b>Ruhanika</b><small>Demo time · not synced</small></div><em>PARTNER</em>
+                    </div>
+                    <div class="player-time" id="her-total">05:19:00</div>
+                    <div class="track"><i id="her-progress"></i></div>
+                    <div class="foot"><span id="her-target-copy">5h 19m of 8 hours</span><span
+                            id="her-milestone">66%</span></div>
+                </article>
+            </div>
+            <p class="demo-note">Ruhanika's time is sample data in this standalone version. Live sharing between phones
+                needs a small hosted database.</p>
+        </section>
+        <section class="timer-section">
+            <div class="heading">
+                <div>
+                    <p class="eyebrow">YOUR FOCUS TIME</p>
+                    <h2>Study timer</h2>
+                </div><span class="status" id="timer-status">● Not studying</span>
+            </div>
+            <div class="timer-card">
+                <div class="timer" id="live-timer">00:00:00</div>
+                <p id="timer-caption">Time accumulated today</p>
+                <div class="actions"><button id="toggle-button">Start studying　▶</button><button class="reset"
+                        id="reset-button">Reset day</button></div>
+                <p class="hint">Pause for a break and start again when you're back. Every interval adds to today's
+                    total.</p>
+            </div>
+        </section>
+        <div class="milestone"><span>✦</span>
+            <div><b id="milestone-title">Your 8-hour milestone is waiting.</b><small id="milestone-subtitle">Reach 8
+                    hours for an achievement. The person with more hours wins.</small></div>
+        </div>
+        <section>
+            <div class="heading">
+                <div>
+                    <p class="eyebrow">CONSISTENCY</p>
+                    <h2>Daily streaks</h2>
+                </div>
+            </div>
+            <div class="streak-grid">
+                <article class="streak"><small>YOUR STREAK</small><b>🔥 <span id="your-streak">0 days</span></b>
+                    <p>Study 3+ hours to keep it alive</p>
+                </article>
+                <article class="streak"><small>RUHANIKA'S STREAK</small><b>🔥 4 days</b>
+                    <p>Sample data until connected</p>
+                </article>
+            </div>
+        </section>
+        <section class="history-section">
+            <div class="heading">
+                <div>
+                    <p class="eyebrow">YOUR RECENT DAYS</p>
+                    <h2>History</h2>
+                </div><span class="date">Daily totals</span>
+            </div>
+            <div class="history" id="history-list">
+                <div class="empty">Your completed days will appear here.</div>
+            </div>
+        </section>
+        <footer>Made for two people working towards something. <span>♡</span></footer>
+    </main>
+    <script src="./app.js"></script>
+</body>
+
 </html>

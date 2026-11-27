@@ -1,20 +1,20 @@
-# Study Duel
+# Study Duel — plain HTML, CSS and JavaScript
 
-A minimal two-person study timer frontend prototype built with React, Vite and lucide-react.
+No React, Vite, npm, build step or server required.
 
 ## Run locally
+Open `index.html` in your browser. For service-worker/PWA testing, run:
 
 ```bash
-npm install
-npm run dev
+python3 -m http.server 8000
 ```
 
-## Current prototype
+Then visit http://localhost:8000.
 
-- Side-by-side daily scoreboard for you and Ruhanika
-- Personal start/pause/resume timer with local persistence
-- 8-hour milestone and independent 3-hour streak concept
-- Daily streak summary
-- Study history moved to a link at the bottom of the dashboard
+## GitHub Pages
+Upload the contents of this folder to the root of your `Study-Duel` repository. In GitHub, go to Settings → Pages → Deploy from a branch → `main` → `/ (root)`.
 
-Ruhanika's study time and streak are demo values until the Supabase integration phase. The frontend currently stores your own timer data in this browser's localStorage.
+Expected URL: https://ishansaini194.github.io/Study-Duel/
+
+## Important limitation
+Your timer is stored in this browser using localStorage. Ruhanika's displayed time is sample data. Two phones cannot see each other's real timer without a shared database/backend. The frontend can remain plain HTML/CSS/JS when that is added.
