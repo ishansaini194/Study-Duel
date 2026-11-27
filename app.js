@@ -14,14 +14,22 @@
     let members = [];
     let activeSession = null;
     let activeInterval = null;
+    let activeIntervalsByUser = {};
+    let sessionsByUser = {};
     let dailyTotals = {};
     let lastSevenDays = [];
     let channel = null;
     let busy = false;
     let dashboardSnapshotAt = Date.now();
+    let serverClockOffsetMs = 0;
+    let lastClockSyncAt = 0;
+    let clockSyncInFlight = null;
+    let refreshInFlight = false;
+    let refreshPending = false;
+    let renderedDayKey = null;
     let toastTimer = null;
 
-    const localDayKey = (date = new Date()) => {
+    const localDayKey = (date = new Date(serverNowMs())) => {
         const parts = new Intl.DateTimeFormat("en-CA", {
             timeZone: TIME_ZONE, year: "numeric", month: "2-digit", day: "2-digit"
         }).formatToParts(date);
@@ -38,6 +46,47 @@
         d.setUTCDate(d.getUTCDate() + n);
         return d;
     };
+    const serverNowMs = () => Date.now() + serverClockOffsetMs;
+    const setServerClockOffset = offset => {
+        dashboardSnapshotAt += offset - serverClockOffsetMs;
+        serverClockOffsetMs = offset;
+    };
+    async function getServerTimestamp() {
+        const requestStartedAt = Date.now();
+        let result;
+        try {
+            result = await supabase.rpc("study_duel_server_now");
+        } catch {
+            return new Date(serverNowMs()).toISOString();
+        }
+        const { data, error } = result;
+        const responseReceivedAt = Date.now();
+        const timestamp = Array.isArray(data) ? data[0] : data;
+        const timestampMs = timestamp ? new Date(timestamp).getTime() : NaN;
+        if (!error && Number.isFinite(timestampMs)) {
+            setServerClockOffset(timestampMs - (requestStartedAt + responseReceivedAt) / 2);
+            lastClockSyncAt = responseReceivedAt;
+            return new Date(timestampMs).toISOString();
+        }
+        return new Date(serverNowMs()).toISOString();
+    }
+    function syncServerClock() {
+        if (clockSyncInFlight || Date.now() - lastClockSyncAt < 5 * 60 * 1000) return;
+        const requestStartedAt = Date.now();
+        lastClockSyncAt = requestStartedAt;
+        clockSyncInFlight = supabase.rpc("study_duel_server_now")
+            .then(({ data, error }) => {
+                const responseReceivedAt = Date.now();
+                const timestamp = Array.isArray(data) ? data[0] : data;
+                const timestampMs = timestamp ? new Date(timestamp).getTime() : NaN;
+                if (!error && Number.isFinite(timestampMs)) {
+                    setServerClockOffset(timestampMs - (requestStartedAt + responseReceivedAt) / 2);
+                    render();
+                }
+            })
+            .catch(error => console.warn("Couldn't sync the server clock; using the device clock for now.", error))
+            .finally(() => { clockSyncInFlight = null; });
+    }
     const formatTime = seconds => {
         seconds = Math.max(0, Math.floor(seconds || 0));
         return [Math.floor(seconds / 3600), Math.floor(seconds % 3600 / 60), seconds % 60]
@@ -77,19 +126,22 @@
         // The fetched total includes the active interval up to the last refresh.
         // Add only its overlap with today so a timer crossing IST midnight doesn't
         // carry yesterday's live seconds into today's total.
-        const liveExtra = userId === currentUser?.id && activeInterval
-            ? Math.max(0, Math.floor((Date.now() - Math.max(dashboardSnapshotAt, startOfDay(new Date()).getTime())) / 1000))
+        const liveExtra = activeIntervalsByUser[userId]
+            ? Math.max(0, Math.floor((serverNowMs() - Math.max(dashboardSnapshotAt, startOfDay(new Date(serverNowMs())).getTime())) / 1000))
             : 0;
         return recorded + liveExtra;
     }
 
     function streakFor(userId) {
         let count = 0;
-        let day = calendarDate(new Date());
-        if ((dailyTotals[userId]?.[localDayKey(day)] || 0) < STREAK_TARGET) {
+        let day = calendarDate(new Date(serverNowMs()));
+        const secondsForDay = date => localDayKey(date) === localDayKey()
+            ? getTodaySeconds(userId)
+            : dailyTotals[userId]?.[localDayKey(date)] || 0;
+        if (secondsForDay(day) < STREAK_TARGET) {
             day = addDays(day, -1);
         }
-        while ((dailyTotals[userId]?.[localDayKey(day)] || 0) >= STREAK_TARGET) {
+        while (secondsForDay(day) >= STREAK_TARGET) {
             count++;
             day = addDays(day, -1);
         }
@@ -100,7 +152,7 @@
         const mine = dailyTotals[currentUser.id] || {};
         const rows = lastSevenDays.map(date => {
             const key = localDayKey(date);
-            const seconds = mine[key] || 0;
+            const seconds = key === localDayKey() ? getTodaySeconds(currentUser.id) : mine[key] || 0;
             const label = key === localDayKey() ? "Today" :
                 date.toLocaleDateString(undefined, { timeZone: TIME_ZONE, weekday: "short", month: "short", day: "numeric" });
             const note = seconds >= DAY_TARGET ? "8h milestone ✦" :
@@ -118,13 +170,19 @@
         const myName = currentMember.display_name;
         const partnerName = partner?.display_name || "Partner";
 
-        $("today-label").textContent = new Date().toLocaleDateString(undefined, {
+        $("today-label").textContent = new Date(serverNowMs()).toLocaleDateString(undefined, {
             timeZone: TIME_ZONE, weekday: "short", month: "short", day: "numeric"
         });
         $("your-name").textContent = myName;
         $("your-avatar").textContent = myName.charAt(0).toUpperCase();
+        const myStatus = getMemberStatus(currentUser.id);
+        $("your-state").textContent = myStatus;
+        $("your-state").classList.toggle("studying", myStatus === "STUDYING");
         $("her-name").textContent = partnerName;
         $("her-avatar").textContent = partnerName.charAt(0).toUpperCase();
+        const partnerStatus = partner ? getMemberStatus(partner.user_id) : "INACTIVE";
+        $("her-state").textContent = partnerStatus;
+        $("her-state").classList.toggle("studying", partnerStatus === "STUDYING");
         $("her-streak-label").textContent = `${partnerName.toUpperCase()}'S STREAK`;
 
         $("your-total").textContent = formatTime(mine);
@@ -164,7 +222,13 @@
         renderHistory();
     }
 
+    function getMemberStatus(userId) {
+        if (activeIntervalsByUser[userId]) return "STUDYING";
+        return sessionsByUser[userId]?.status === "paused" ? "PAUSED" : "INACTIVE";
+    }
+
     async function loadDashboard() {
+        syncServerClock();
         const { data: memberRows, error: memberError } = await supabase
             .from("duel_members").select("user_id,display_name").order("joined_at");
         if (memberError) throw memberError;
@@ -179,7 +243,7 @@
             $("sync-note").textContent = "Your scores update automatically when either of you studies.";
         }
 
-        const today = startOfDay(new Date());
+        const today = startOfDay(new Date(serverNowMs()));
         const rangeStart = startOfDay(addDays(today, -6));
         const rangeEnd = startOfDay(addDays(today, 1));
         lastSevenDays = Array.from({ length: 7 }, (_, i) => addDays(rangeStart, i));
@@ -194,12 +258,14 @@
         if (intervalsError) throw intervalsError;
 
         dailyTotals = {};
+        activeIntervalsByUser = {};
         for (const member of members) dailyTotals[member.user_id] = {};
-        const now = Date.now();
+        const now = serverNowMs();
         for (const interval of intervals || []) {
             const start = new Date(interval.started_at).getTime();
             const end = interval.ended_at ? new Date(interval.ended_at).getTime() : now;
             if (!dailyTotals[interval.user_id]) dailyTotals[interval.user_id] = {};
+            if (!interval.ended_at) activeIntervalsByUser[interval.user_id] = interval;
             for (const date of lastSevenDays) {
                 const dayStart = startOfDay(date).getTime();
                 const dayEnd = startOfDay(addDays(date, 1)).getTime();
@@ -211,15 +277,28 @@
             }
         }
 
-        dashboardSnapshotAt = Date.now();
-        const { data: session, error: sessionError } = await supabase
+        dashboardSnapshotAt = serverNowMs();
+        const memberIds = members.map(member => member.user_id);
+        let { data: sessionRows, error: sessionError } = await supabase
             .from("study_sessions")
             .select("id,user_id,status,started_at")
-            .eq("user_id", currentUser.id)
+            .in("user_id", memberIds)
             .in("status", ["running", "paused"])
-            .maybeSingle();
-        if (sessionError) throw sessionError;
-        activeSession = session || null;
+            .order("started_at", { ascending: false });
+        if (sessionError) {
+            const ownSession = await supabase.from("study_sessions")
+                .select("id,user_id,status,started_at")
+                .eq("user_id", currentUser.id)
+                .in("status", ["running", "paused"])
+                .maybeSingle();
+            if (ownSession.error) throw ownSession.error;
+            sessionRows = ownSession.data ? [ownSession.data] : [];
+        }
+        sessionsByUser = {};
+        for (const session of sessionRows || []) {
+            if (!sessionsByUser[session.user_id]) sessionsByUser[session.user_id] = session;
+        }
+        activeSession = sessionsByUser[currentUser.id] || null;
 
         if (activeSession) {
             const { data: interval, error: intervalError } = await supabase
@@ -238,11 +317,22 @@
     }
 
     async function refreshSafely() {
+        if (refreshInFlight) {
+            refreshPending = true;
+            return;
+        }
+        refreshInFlight = true;
         try {
             await loadDashboard();
         } catch (error) {
             console.error(error);
             showToast(error.message || "Couldn't refresh the scoreboard.");
+        } finally {
+            refreshInFlight = false;
+            if (refreshPending) {
+                refreshPending = false;
+                queueMicrotask(() => refreshSafely());
+            }
         }
     }
 
@@ -251,7 +341,7 @@
         setBusy(true);
         try {
             if (activeInterval) {
-                const now = new Date().toISOString();
+                const now = await getServerTimestamp();
                 const { error: pauseError } = await supabase.from("study_sessions")
                     .update({ status: "paused" })
                     .eq("id", activeSession.id)
@@ -274,7 +364,7 @@
                     .eq("id", activeSession.id)
                     .eq("user_id", currentUser.id);
                 if (resumeError) throw resumeError;
-                const startedAt = new Date().toISOString();
+                const startedAt = await getServerTimestamp();
                 const { error: intervalError } = await supabase.from("study_intervals").insert({
                     session_id: activeSession.id,
                     user_id: currentUser.id,
@@ -288,7 +378,7 @@
                     throw intervalError;
                 }
             } else {
-                const startedAt = new Date().toISOString();
+                const startedAt = await getServerTimestamp();
                 const { data: session, error: sessionError } = await supabase.from("study_sessions")
                     .insert({ user_id: currentUser.id, status: "running", started_at: startedAt })
                     .select("id,user_id,status,started_at")
@@ -301,7 +391,7 @@
                 });
                 if (intervalError) {
                     await supabase.from("study_sessions")
-                        .update({ status: "completed", ended_at: new Date().toISOString() })
+                        .update({ status: "completed", ended_at: await getServerTimestamp() })
                         .eq("id", session.id);
                     throw intervalError;
                 }
@@ -326,7 +416,7 @@
         if (!window.confirm("Stop this study session? Your recorded study time will be kept.")) return;
         setBusy(true);
         try {
-            const now = new Date().toISOString();
+            const now = await getServerTimestamp();
             const { error: stopError } = await supabase.from("study_sessions")
                 .update({ status: "completed", ended_at: now })
                 .eq("id", activeSession.id)
@@ -360,7 +450,9 @@
         channel = supabase.channel("study-duel-live")
             .on("postgres_changes", { event: "*", schema: "public", table: "study_intervals" }, () => refreshSafely())
             .on("postgres_changes", { event: "*", schema: "public", table: "study_sessions" }, () => refreshSafely())
-            .subscribe();
+            .subscribe(status => {
+                if (status === "SUBSCRIBED") refreshSafely();
+            });
     }
 
     async function signIn(event) {
@@ -406,6 +498,8 @@
         currentMember = null;
         activeSession = null;
         activeInterval = null;
+        activeIntervalsByUser = {};
+        sessionsByUser = {};
         showLogin("");
     }
 
@@ -441,18 +535,34 @@
         });
         supabase.auth.onAuthStateChange((event, session) => {
             if (event === "SIGNED_OUT") {
+                if (channel) {
+                    supabase.removeChannel(channel);
+                    channel = null;
+                }
                 currentUser = null;
                 currentMember = null;
                 activeSession = null;
                 activeInterval = null;
+                activeIntervalsByUser = {};
+                sessionsByUser = {};
                 showLogin("");
             }
         });
         document.addEventListener("visibilitychange", () => {
             if (!document.hidden && currentUser) refreshSafely();
         });
+        window.addEventListener("online", () => {
+            if (currentUser) refreshSafely();
+        });
         setInterval(() => {
-            if (currentUser) render();
+            if (currentUser) {
+                render();
+                const dayKey = localDayKey();
+                if (dayKey !== renderedDayKey) {
+                    renderedDayKey = dayKey;
+                    refreshSafely();
+                }
+            }
         }, 1000);
     }
 
