@@ -3,6 +3,8 @@
 
     const DAY_TARGET = 8 * 3600;
     const STREAK_TARGET = 3 * 3600;
+    const TIME_ZONE = "Asia/Kolkata";
+    const IST_OFFSET_MS = 330 * 60 * 1000;
     const cfg = window.STUDY_DUEL_CONFIG || {};
     const $ = id => document.getElementById(id);
 
@@ -20,15 +22,20 @@
     let toastTimer = null;
 
     const localDayKey = (date = new Date()) => {
-        const y = date.getFullYear();
-        const m = String(date.getMonth() + 1).padStart(2, "0");
-        const d = String(date.getDate()).padStart(2, "0");
-        return `${y}-${m}-${d}`;
+        const parts = new Intl.DateTimeFormat("en-CA", {
+            timeZone: TIME_ZONE, year: "numeric", month: "2-digit", day: "2-digit"
+        }).formatToParts(date);
+        const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+        return `${values.year}-${values.month}-${values.day}`;
     };
-    const startOfDay = date => new Date(date.getFullYear(), date.getMonth(), date.getDate());
+    const calendarDate = date => {
+        const [year, month, day] = localDayKey(date).split("-").map(Number);
+        return new Date(Date.UTC(year, month - 1, day));
+    };
+    const startOfDay = date => new Date(calendarDate(date).getTime() - IST_OFFSET_MS);
     const addDays = (date, n) => {
-        const d = new Date(date);
-        d.setDate(d.getDate() + n);
+        const d = calendarDate(date);
+        d.setUTCDate(d.getUTCDate() + n);
         return d;
     };
     const formatTime = seconds => {
@@ -68,16 +75,17 @@
         const today = localDayKey();
         const recorded = dailyTotals[userId]?.[today] || 0;
         // The fetched total includes the active interval up to the last refresh.
-        // Add the elapsed seconds since that snapshot so the visible clock ticks smoothly.
+        // Add only its overlap with today so a timer crossing IST midnight doesn't
+        // carry yesterday's live seconds into today's total.
         const liveExtra = userId === currentUser?.id && activeInterval
-            ? Math.max(0, Math.floor((Date.now() - dashboardSnapshotAt) / 1000))
+            ? Math.max(0, Math.floor((Date.now() - Math.max(dashboardSnapshotAt, startOfDay(new Date()).getTime())) / 1000))
             : 0;
         return recorded + liveExtra;
     }
 
     function streakFor(userId) {
         let count = 0;
-        let day = startOfDay(new Date());
+        let day = calendarDate(new Date());
         if ((dailyTotals[userId]?.[localDayKey(day)] || 0) < STREAK_TARGET) {
             day = addDays(day, -1);
         }
@@ -94,7 +102,7 @@
             const key = localDayKey(date);
             const seconds = mine[key] || 0;
             const label = key === localDayKey() ? "Today" :
-                date.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+                date.toLocaleDateString(undefined, { timeZone: TIME_ZONE, weekday: "short", month: "short", day: "numeric" });
             const note = seconds >= DAY_TARGET ? "8h milestone ✦" :
                 seconds >= STREAK_TARGET ? "Streak kept" : "Below 3h";
             return `<div class="history-row"><span>${label}</span><span class="history-hours">${formatHours(seconds)}</span><span class="history-meta">${note}</span></div>`;
@@ -111,7 +119,7 @@
         const partnerName = partner?.display_name || "Partner";
 
         $("today-label").textContent = new Date().toLocaleDateString(undefined, {
-            weekday: "short", month: "short", day: "numeric"
+            timeZone: TIME_ZONE, weekday: "short", month: "short", day: "numeric"
         });
         $("your-name").textContent = myName;
         $("your-avatar").textContent = myName.charAt(0).toUpperCase();
@@ -172,8 +180,8 @@
         }
 
         const today = startOfDay(new Date());
-        const rangeStart = addDays(today, -6);
-        const rangeEnd = addDays(today, 1);
+        const rangeStart = startOfDay(addDays(today, -6));
+        const rangeEnd = startOfDay(addDays(today, 1));
         lastSevenDays = Array.from({ length: 7 }, (_, i) => addDays(rangeStart, i));
 
         const startISO = rangeStart.toISOString();
@@ -194,7 +202,7 @@
             if (!dailyTotals[interval.user_id]) dailyTotals[interval.user_id] = {};
             for (const date of lastSevenDays) {
                 const dayStart = startOfDay(date).getTime();
-                const dayEnd = addDays(startOfDay(date), 1).getTime();
+                const dayEnd = startOfDay(addDays(date, 1)).getTime();
                 const overlap = Math.max(0, Math.min(end, dayEnd) - Math.max(start, dayStart));
                 if (overlap > 0) {
                     const key = localDayKey(date);
@@ -203,7 +211,7 @@
             }
         }
 
-        dashboardSnapshotAt = now;
+        dashboardSnapshotAt = Date.now();
         const { data: session, error: sessionError } = await supabase
             .from("study_sessions")
             .select("id,user_id,status,started_at")
@@ -244,39 +252,52 @@
         try {
             if (activeInterval) {
                 const now = new Date().toISOString();
-                const { error: closeError } = await supabase.from("study_intervals")
-                    .update({ ended_at: now })
-                    .eq("id", activeInterval.id)
-                    .eq("user_id", currentUser.id);
-                if (closeError) throw closeError;
                 const { error: pauseError } = await supabase.from("study_sessions")
                     .update({ status: "paused" })
                     .eq("id", activeSession.id)
                     .eq("user_id", currentUser.id);
                 if (pauseError) throw pauseError;
+                const { error: closeError } = await supabase.from("study_intervals")
+                    .update({ ended_at: now })
+                    .eq("id", activeInterval.id)
+                    .eq("user_id", currentUser.id);
+                if (closeError) {
+                    await supabase.from("study_sessions")
+                        .update({ status: "running" })
+                        .eq("id", activeSession.id)
+                        .eq("user_id", currentUser.id);
+                    throw closeError;
+                }
             } else if (activeSession) {
                 const { error: resumeError } = await supabase.from("study_sessions")
                     .update({ status: "running" })
                     .eq("id", activeSession.id)
                     .eq("user_id", currentUser.id);
                 if (resumeError) throw resumeError;
+                const startedAt = new Date().toISOString();
                 const { error: intervalError } = await supabase.from("study_intervals").insert({
                     session_id: activeSession.id,
                     user_id: currentUser.id,
-                    started_at: new Date().toISOString()
+                    started_at: startedAt
                 });
-                if (intervalError) throw intervalError;
+                if (intervalError) {
+                    await supabase.from("study_sessions")
+                        .update({ status: "paused" })
+                        .eq("id", activeSession.id)
+                        .eq("user_id", currentUser.id);
+                    throw intervalError;
+                }
             } else {
-                dashboardSnapshotAt = now;
-        const { data: session, error: sessionError } = await supabase.from("study_sessions")
-                    .insert({ user_id: currentUser.id, status: "running" })
+                const startedAt = new Date().toISOString();
+                const { data: session, error: sessionError } = await supabase.from("study_sessions")
+                    .insert({ user_id: currentUser.id, status: "running", started_at: startedAt })
                     .select("id,user_id,status,started_at")
                     .single();
                 if (sessionError) throw sessionError;
                 const { error: intervalError } = await supabase.from("study_intervals").insert({
                     session_id: session.id,
                     user_id: currentUser.id,
-                    started_at: new Date().toISOString()
+                    started_at: startedAt
                 });
                 if (intervalError) {
                     await supabase.from("study_sessions")
@@ -288,7 +309,12 @@
             await loadDashboard();
         } catch (error) {
             console.error(error);
-            showToast(error.message || "Timer action failed. Please try again.");
+            if (error.code === "23505") {
+                await refreshSafely();
+                showToast("A timer was changed in another tab. The current state has been refreshed.");
+            } else {
+                showToast(error.message || "Timer action failed. Please try again.");
+            }
         } finally {
             setBusy(false);
             render();
@@ -301,18 +327,24 @@
         setBusy(true);
         try {
             const now = new Date().toISOString();
-            if (activeInterval) {
-                const { error } = await supabase.from("study_intervals")
-                    .update({ ended_at: now })
-                    .eq("id", activeInterval.id)
-                    .eq("user_id", currentUser.id);
-                if (error) throw error;
-            }
             const { error: stopError } = await supabase.from("study_sessions")
                 .update({ status: "completed", ended_at: now })
                 .eq("id", activeSession.id)
                 .eq("user_id", currentUser.id);
             if (stopError) throw stopError;
+            if (activeInterval) {
+                const { error } = await supabase.from("study_intervals")
+                    .update({ ended_at: now })
+                    .eq("id", activeInterval.id)
+                    .eq("user_id", currentUser.id);
+                if (error) {
+                    await supabase.from("study_sessions")
+                        .update({ status: "running", ended_at: null })
+                        .eq("id", activeSession.id)
+                        .eq("user_id", currentUser.id);
+                    throw error;
+                }
+            }
             await loadDashboard();
         } catch (error) {
             console.error(error);

@@ -21,6 +21,8 @@ The project expects these tables and policies to exist:
 
 Run the database SQL setup provided during the Study Duel setup. Add the two Auth user IDs to `duel_members` with display names `Ishan` and `Ruhanika`.
 
+Then run [`supabase/migrations/20261127000000_prevent_duplicate_active_study.sql`](supabase/migrations/20261127000000_prevent_duplicate_active_study.sql) in the Supabase SQL Editor. It adds database constraints so one user cannot have multiple active sessions or open intervals, including when two tabs submit at nearly the same time. Resolve any existing duplicate active sessions or open intervals before applying it.
+
 ## 3. Authentication
 
 Both users sign in with their existing email and password. Supabase Auth persists the session in that browser, so they generally won't need to sign in again on each visit.
@@ -49,7 +51,7 @@ Expected URL: https://ishansaini194.github.io/Study-Duel/
 - Pause closes the current interval but keeps the same session open.
 - Resume adds another interval to that same session.
 - Stop closes the session. Previously recorded time is retained.
-- Daily totals are calculated from all intervals, so stopping and starting again later the same day still adds to that day's total.
+- Daily totals are calculated from all intervals using Asia/Kolkata day boundaries, so stopping and starting again later the same day still adds to that day's total.
 - Each person's streak is independent and requires 3 hours on a day.
 - Eight hours is an achievement marker, not the minimum needed to win.
 
