@@ -8,4 +8,7 @@ window.STUDY_DUEL_CONFIG = {
 
 // Public VAPID key for browser push subscriptions. Set after generating the
 // server VAPID key pair; the private key belongs only in Supabase Edge secrets.
-window.STUDY_DUEL_CONFIG.vapidPublicKey = "PASTE_VAPID_PUBLIC_KEY";
+window.STUDY_DUEL_CONFIG.vapidPublicKey = "BCeDMgJVWedfAorx8RsX3wRjTN2bsmWOH6rgmWpGdJWHZATf0XT6dKW4mLLMPE6bbOGu0EKJ749tAnj5JPvrJT0";
+// | create_secret                        |
+// | ------------------------------------ |
+// | 881e36ed-acee-4707-ba32-2e3ff20eeee1 |
