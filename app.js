@@ -8,6 +8,9 @@
     const cfg = window.STUDY_DUEL_CONFIG || {};
     const $ = id => document.getElementById(id);
     const dashboardSnapshotStorageKey = userId => `study-duel-dashboard:${userId}`;
+    const REFRESH_CANCELLED = "cancelled";
+    const REFRESH_SUCCESS = "success";
+    const REFRESH_ERROR = "error";
 
     let supabase;
     let currentUser = null;
@@ -28,9 +31,11 @@
     let lastClockSyncAt = 0;
     let clockSyncInFlight = null;
     let dashboardLoadVersion = 0;
+    let dashboardInvalidationVersion = 0;
     let dashboardLoadQueue = Promise.resolve();
     let channelGeneration = 0;
     let reconnectTimer = null;
+    let realtimeDashboardRefreshTimer = null;
     let reconnectAttempts = 0;
     let realtimeConnected = false;
     let renderedDayKey = null;
@@ -54,19 +59,6 @@
         return d;
     };
     const serverNowMs = () => Date.now() + serverClockOffsetMs;
-    // TEMPORARY: remove these diagnostics after investigating the dashboard load failure.
-    function logDashboardSupabaseError(query, error, parameters = null) {
-        console.error("[Study Duel diagnostic] Supabase query failed", {
-            query,
-            parameters,
-            code: error?.code ?? null,
-            message: error?.message ?? null,
-            details: error?.details ?? null,
-            hint: error?.hint ?? null,
-            status: error?.status ?? null,
-            error,
-        });
-    }
     const setServerClockOffset = offset => {
         dashboardSnapshotAt += offset - serverClockOffsetMs;
         serverClockOffsetMs = offset;
@@ -106,14 +98,10 @@
                     setServerClockOffset(timestampMs - (requestStartedAt + responseReceivedAt) / 2);
                     render();
                 } else {
-                    logDashboardSupabaseError("RPC public.study_duel_server_now (background clock sync)", error);
                     console.warn("Server clock sync failed; timer actions require a successful server clock check.", error);
                 }
             })
-            .catch(error => {
-                logDashboardSupabaseError("RPC public.study_duel_server_now (background clock sync)", error);
-                console.warn("Server clock sync failed; timer actions require a successful server clock check.", error);
-            })
+            .catch(error => console.warn("Server clock sync failed; timer actions require a successful server clock check.", error))
             .finally(() => { clockSyncInFlight = null; });
     }
     const formatTime = seconds => {
@@ -320,10 +308,7 @@
         syncServerClock();
         const { data: memberRows, error: memberError } = await supabase
             .from("duel_members").select("user_id,display_name").order("joined_at");
-        if (memberError) {
-            logDashboardSupabaseError("public.duel_members SELECT user_id,display_name ORDER BY joined_at", memberError);
-            throw memberError;
-        }
+        if (memberError) throw memberError;
         const nextMembers = memberRows || [];
         const userId = currentUser.id;
         const nextCurrentMember = nextMembers.find(member => member.user_id === userId);
@@ -343,14 +328,7 @@
             .select("id,session_id,user_id,started_at,ended_at")
             .lt("started_at", endISO)
             .or(`ended_at.is.null,ended_at.gt.${startISO}`);
-        if (intervalsError) {
-            logDashboardSupabaseError(
-                "public.study_intervals SELECT id,session_id,user_id,started_at,ended_at WHERE started_at < endISO AND (ended_at IS NULL OR ended_at > startISO)",
-                intervalsError,
-                { endISO, startISO },
-            );
-            throw intervalsError;
-        }
+        if (intervalsError) throw intervalsError;
 
         const loadedAt = serverNowMs();
         const nextDailyTotals = {};
@@ -380,24 +358,12 @@
             .in("status", ["running", "paused"])
             .order("started_at", { ascending: false });
         if (sessionError) {
-            logDashboardSupabaseError(
-                "public.study_sessions SELECT id,user_id,status,started_at WHERE user_id IN memberIds AND status IN (running, paused) ORDER BY started_at DESC",
-                sessionError,
-                { memberIds, statuses: ["running", "paused"] },
-            );
             const ownSession = await supabase.from("study_sessions")
                 .select("id,user_id,status,started_at")
                 .eq("user_id", userId)
                 .in("status", ["running", "paused"])
                 .maybeSingle();
-            if (ownSession.error) {
-                logDashboardSupabaseError(
-                    "public.study_sessions SELECT id,user_id,status,started_at WHERE user_id = signed-in user AND status IN (running, paused) LIMIT 1",
-                    ownSession.error,
-                    { userId, statuses: ["running", "paused"] },
-                );
-                throw ownSession.error;
-            }
+            if (ownSession.error) throw ownSession.error;
             sessionRows = ownSession.data ? [ownSession.data] : [];
         }
         const nextSessionsByUser = {};
@@ -415,14 +381,7 @@
                 .eq("user_id", userId)
                 .is("ended_at", null)
                 .maybeSingle();
-            if (intervalError) {
-                logDashboardSupabaseError(
-                    "public.study_intervals SELECT id,started_at WHERE session_id = activeSession.id AND user_id = signed-in user AND ended_at IS NULL LIMIT 1",
-                    intervalError,
-                    { sessionId: nextActiveSession.id, userId },
-                );
-                throw intervalError;
-            }
+            if (intervalError) throw intervalError;
             nextActiveInterval = interval || null;
         }
 
@@ -459,51 +418,57 @@
     }
 
     function refreshSafely() {
+        clearRealtimeDashboardRefreshTimer();
         const version = ++dashboardLoadVersion;
+        const invalidationVersion = dashboardInvalidationVersion;
         const requestedUserId = currentUser?.id;
         const request = dashboardLoadQueue.then(async () => {
-            if (version !== dashboardLoadVersion || !requestedUserId || currentUser?.id !== requestedUserId) {
-                console.warn("[Study Duel diagnostic] refreshSafely returned false: invalidated or superseded before loading", {
-                    version,
-                    currentVersion: dashboardLoadVersion,
-                    requestedUserId: requestedUserId ?? null,
-                    currentUserId: currentUser?.id ?? null,
-                    userIdAvailable: Boolean(requestedUserId),
-                });
-                return false;
-            }
+            const cancellation = getDashboardRefreshCancellation(
+                version,
+                invalidationVersion,
+                requestedUserId,
+            );
+            if (cancellation) return cancellation;
+
             try {
                 const snapshot = await loadDashboardSnapshot();
-                if (version !== dashboardLoadVersion || currentUser?.id !== requestedUserId) {
-                    console.warn("[Study Duel diagnostic] refreshSafely returned false: load completed after invalidation or supersession", {
-                        version,
-                        currentVersion: dashboardLoadVersion,
-                        requestedUserId,
-                        currentUserId: currentUser?.id ?? null,
-                    });
-                    return false;
-                }
+                const stale = getDashboardRefreshCancellation(
+                    version,
+                    invalidationVersion,
+                    requestedUserId,
+                );
+                if (stale) return stale;
                 commitDashboardSnapshot(snapshot);
-                return true;
+                return { status: REFRESH_SUCCESS };
             } catch (error) {
-                console.error("[Study Duel diagnostic] refreshSafely returned false because the dashboard load threw", {
-                    requestedUserId: requestedUserId ?? null,
-                    currentUserId: currentUser?.id ?? null,
-                    error,
-                });
-                if (version === dashboardLoadVersion && currentUser?.id === requestedUserId) {
-                    console.error(error);
-                    if (!navigator.onLine) {
-                        setConnectionStatus("OFFLINE");
-                    } else {
-                        showToast(error.message || "Couldn't refresh the scoreboard.");
-                    }
+                const stale = getDashboardRefreshCancellation(
+                    version,
+                    invalidationVersion,
+                    requestedUserId,
+                );
+                if (stale) return stale;
+
+                console.error(error);
+                if (!navigator.onLine) {
+                    setConnectionStatus("OFFLINE");
+                } else {
+                    showToast(error.message || "Couldn't refresh the scoreboard.");
                 }
-                return false;
+                return { status: REFRESH_ERROR, error };
             }
         });
-        dashboardLoadQueue = request.catch(() => false);
+        dashboardLoadQueue = request.catch(error => ({ status: REFRESH_ERROR, error }));
         return request;
+    }
+
+    function getDashboardRefreshCancellation(version, invalidationVersion, requestedUserId) {
+        if (!requestedUserId || invalidationVersion !== dashboardInvalidationVersion || currentUser?.id !== requestedUserId) {
+            return { status: REFRESH_CANCELLED, reason: "invalidated" };
+        }
+        if (version !== dashboardLoadVersion) {
+            return { status: REFRESH_CANCELLED, reason: "superseded" };
+        }
+        return null;
     }
 
     async function startOrPause() {
@@ -559,6 +524,19 @@
         reconnectTimer = null;
     }
 
+    function clearRealtimeDashboardRefreshTimer() {
+        if (realtimeDashboardRefreshTimer) clearTimeout(realtimeDashboardRefreshTimer);
+        realtimeDashboardRefreshTimer = null;
+    }
+
+    function scheduleRealtimeDashboardRefresh() {
+        if (realtimeDashboardRefreshTimer) return;
+        realtimeDashboardRefreshTimer = setTimeout(() => {
+            realtimeDashboardRefreshTimer = null;
+            refreshSafely();
+        }, 75);
+    }
+
     function scheduleRealtimeReconnect() {
         if (reconnectTimer || !currentUser || !navigator.onLine) return;
         const baseDelay = Math.min(30_000, 1_000 * (2 ** Math.min(reconnectAttempts, 5)));
@@ -587,8 +565,8 @@
         if (generation !== channelGeneration || !currentUser || !navigator.onLine) return;
 
         const nextChannel = supabase.channel("study-duel-live")
-            .on("postgres_changes", { event: "*", schema: "public", table: "study_intervals" }, () => refreshSafely())
-            .on("postgres_changes", { event: "*", schema: "public", table: "study_sessions" }, () => refreshSafely())
+            .on("postgres_changes", { event: "*", schema: "public", table: "study_intervals" }, scheduleRealtimeDashboardRefresh)
+            .on("postgres_changes", { event: "*", schema: "public", table: "study_sessions" }, scheduleRealtimeDashboardRefresh)
             .subscribe(status => {
                 if (generation !== channelGeneration) return;
                 if (status === "SUBSCRIBED") {
@@ -596,7 +574,7 @@
                     reconnectAttempts = 0;
                     clearReconnectTimer();
                     setConnectionStatus("LIVE SYNC", true);
-                    refreshSafely();
+                    scheduleRealtimeDashboardRefresh();
                 } else if (["CHANNEL_ERROR", "TIMED_OUT", "CLOSED"].includes(status)) {
                     realtimeConnected = false;
                     scheduleRealtimeReconnect();
@@ -608,6 +586,7 @@
     function stopRealtime() {
         channelGeneration++;
         clearReconnectTimer();
+        clearRealtimeDashboardRefreshTimer();
         realtimeConnected = false;
         const previous = channel;
         channel = null;
@@ -620,6 +599,8 @@
 
     function invalidateDashboardLoads() {
         dashboardLoadVersion++;
+        dashboardInvalidationVersion++;
+        clearRealtimeDashboardRefreshTimer();
     }
 
     async function registerServiceWorker() {
@@ -784,7 +765,7 @@
             console.warn("Couldn't refresh the saved sign-in state.", error);
         }
         const refreshed = await refreshSafely();
-        if (refreshed) showApp();
+        if (refreshed.status === REFRESH_SUCCESS) showApp();
         await refreshNotificationControl();
         if (forceReconnect || !realtimeConnected) await subscribeRealtime();
     }
@@ -800,7 +781,7 @@
             const { data, error } = await supabase.auth.signInWithPassword({ email, password });
             if (error) throw error;
             currentUser = data.user;
-            await initializeSignedInUser(data.session);
+            await initializeSignedInUser();
         } catch (error) {
             $("login-error").textContent = error.message || "Sign in failed.";
         } finally {
@@ -808,24 +789,19 @@
         }
     }
 
-    async function initializeSignedInUser(session = null) {
-        console.info("[Study Duel diagnostic] initializeSignedInUser auth state", {
-            userId: currentUser?.id ?? null,
-            userIdAvailable: Boolean(currentUser?.id),
-            sessionAvailable: Boolean(session),
-            sessionUserId: session?.user?.id ?? null,
-            sessionMatchesCurrentUser: Boolean(currentUser?.id && session?.user?.id === currentUser.id),
-        });
+    async function initializeSignedInUser() {
+        const initializingUserId = currentUser?.id;
         try {
-            const refreshed = await refreshSafely();
-            if (!refreshed) {
-                console.warn("[Study Duel diagnostic] initializeSignedInUser received refreshSafely=false", {
-                    userId: currentUser?.id ?? null,
-                    userIdAvailable: Boolean(currentUser?.id),
-                    sessionAvailable: Boolean(session),
-                });
-                throw new Error("Couldn't load your Study Duel dashboard. Check your connection and try again.");
+            let refreshed = await refreshSafely();
+            while (
+                refreshed.status === REFRESH_CANCELLED &&
+                refreshed.reason === "superseded" &&
+                currentUser?.id === initializingUserId
+            ) {
+                refreshed = await dashboardLoadQueue;
             }
+            if (refreshed.status === REFRESH_CANCELLED) return;
+            if (refreshed.status === REFRESH_ERROR) throw refreshed.error;
             showApp();
             await subscribeRealtime();
             await refreshNotificationControl();
@@ -901,7 +877,7 @@
             }
             if (data.session?.user) {
                 currentUser = data.session.user;
-                await initializeSignedInUser(data.session);
+                await initializeSignedInUser();
             } else {
                 showLogin("");
             }
