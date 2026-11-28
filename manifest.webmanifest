@@ -1,1 +1,13 @@
-{"name":"Study Duel","short_name":"Study Duel","start_url":"./","scope":"./","display":"standalone","background_color":"#101510","theme_color":"#101510"}
+{
+  "id": "./",
+  "name": "Study Duel",
+  "short_name": "Study Duel",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#101116",
+  "theme_color": "#101116",
+  "icons": [
+    { "src": "./icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

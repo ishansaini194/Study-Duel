@@ -7,15 +7,18 @@
     const IST_OFFSET_MS = 330 * 60 * 1000;
     const cfg = window.STUDY_DUEL_CONFIG || {};
     const $ = id => document.getElementById(id);
+    const dashboardSnapshotStorageKey = userId => `study-duel-dashboard:${userId}`;
 
     let supabase;
     let currentUser = null;
     let currentMember = null;
+    let hasDashboardSnapshot = false;
     let members = [];
     let activeSession = null;
     let activeInterval = null;
     let activeIntervalsByUser = {};
     let sessionsByUser = {};
+    let serviceWorkerRegistration = null;
     let dailyTotals = {};
     let lastSevenDays = [];
     let channel = null;
@@ -24,8 +27,12 @@
     let serverClockOffsetMs = 0;
     let lastClockSyncAt = 0;
     let clockSyncInFlight = null;
-    let refreshInFlight = false;
-    let refreshPending = false;
+    let dashboardLoadVersion = 0;
+    let dashboardLoadQueue = Promise.resolve();
+    let channelGeneration = 0;
+    let reconnectTimer = null;
+    let reconnectAttempts = 0;
+    let realtimeConnected = false;
     let renderedDayKey = null;
     let toastTimer = null;
 
@@ -50,14 +57,16 @@
     const setServerClockOffset = offset => {
         dashboardSnapshotAt += offset - serverClockOffsetMs;
         serverClockOffsetMs = offset;
+        if (currentUser && currentMember) saveDashboardSnapshot();
     };
     async function getServerTimestamp() {
         const requestStartedAt = Date.now();
         let result;
         try {
             result = await supabase.rpc("study_duel_server_now");
-        } catch {
-            return new Date(serverNowMs()).toISOString();
+        } catch (error) {
+            console.error("The server clock check failed.", error);
+            throw new Error("Couldn't verify the Study Duel server clock. Your timer was not changed. Check your connection and try again.");
         }
         const { data, error } = result;
         const responseReceivedAt = Date.now();
@@ -68,7 +77,8 @@
             lastClockSyncAt = responseReceivedAt;
             return new Date(timestampMs).toISOString();
         }
-        return new Date(serverNowMs()).toISOString();
+        console.error("The server clock RPC returned no valid timestamp.", error);
+        throw new Error("Couldn't verify the Study Duel server clock. Your timer was not changed. Check your connection and try again.");
     }
     function syncServerClock() {
         if (clockSyncInFlight || Date.now() - lastClockSyncAt < 5 * 60 * 1000) return;
@@ -82,9 +92,11 @@
                 if (!error && Number.isFinite(timestampMs)) {
                     setServerClockOffset(timestampMs - (requestStartedAt + responseReceivedAt) / 2);
                     render();
+                } else {
+                    console.warn("Server clock sync failed; timer actions require a successful server clock check.", error);
                 }
             })
-            .catch(error => console.warn("Couldn't sync the server clock; using the device clock for now.", error))
+            .catch(error => console.warn("Server clock sync failed; timer actions require a successful server clock check.", error))
             .finally(() => { clockSyncInFlight = null; });
     }
     const formatTime = seconds => {
@@ -119,6 +131,66 @@
         $("stop-button").disabled = value || !activeSession;
         $("login-button").disabled = value;
     };
+    function setConnectionStatus(label, connected = false) {
+        const el = $("connection-status");
+        el.textContent = label;
+        el.classList.toggle("offline", !connected);
+    }
+    function saveDashboardSnapshot() {
+        if (!currentUser || !currentMember || !hasDashboardSnapshot) return;
+        try {
+            localStorage.setItem(dashboardSnapshotStorageKey(currentUser.id), JSON.stringify({
+                userId: currentUser.id,
+                members,
+                dailyTotals,
+                lastSevenDays: lastSevenDays.map(date => date.toISOString()),
+                activeSession,
+                activeInterval,
+                activeIntervalsByUser,
+                sessionsByUser,
+                dashboardSnapshotAt,
+                serverClockOffsetMs,
+            }));
+        } catch (error) {
+            console.warn("Couldn't cache the last Study Duel snapshot for offline viewing.", error);
+        }
+    }
+    function restoreDashboardSnapshot() {
+        if (!currentUser) return false;
+        try {
+            const raw = localStorage.getItem(dashboardSnapshotStorageKey(currentUser.id));
+            if (!raw) return false;
+            const snapshot = JSON.parse(raw);
+            if (snapshot.userId !== currentUser.id || !Array.isArray(snapshot.members)) return false;
+            members = snapshot.members;
+            currentMember = members.find(member => member.user_id === currentUser.id) || null;
+            if (!currentMember) return false;
+            dailyTotals = snapshot.dailyTotals || {};
+            activeSession = snapshot.activeSession || null;
+            activeInterval = snapshot.activeInterval || null;
+            activeIntervalsByUser = snapshot.activeIntervalsByUser || {};
+            sessionsByUser = snapshot.sessionsByUser || {};
+            dashboardSnapshotAt = Number(snapshot.dashboardSnapshotAt) || Date.now();
+            serverClockOffsetMs = Number(snapshot.serverClockOffsetMs) || 0;
+            const today = startOfDay(new Date(serverNowMs()));
+            const rangeStart = startOfDay(addDays(today, -6));
+            lastSevenDays = Array.from({ length: 7 }, (_, index) => addDays(rangeStart, index));
+            hasDashboardSnapshot = true;
+            $("sync-note").textContent = "Showing the last synced timer state. Timer actions need a live connection.";
+            setConnectionStatus(navigator.onLine ? "SYNCING" : "OFFLINE");
+            render();
+            return true;
+        } catch (error) {
+            console.warn("Couldn't restore the cached Study Duel snapshot.", error);
+            return false;
+        }
+    }
+    function requireOnline() {
+        if (navigator.onLine) return true;
+        setConnectionStatus("OFFLINE");
+        showToast("You're offline. This timer change wasn't saved.");
+        return false;
+    }
 
     function getTodaySeconds(userId) {
         const today = localDayKey();
@@ -227,58 +299,53 @@
         return sessionsByUser[userId]?.status === "paused" ? "PAUSED" : "INACTIVE";
     }
 
-    async function loadDashboard() {
+    async function loadDashboardSnapshot() {
         syncServerClock();
         const { data: memberRows, error: memberError } = await supabase
             .from("duel_members").select("user_id,display_name").order("joined_at");
         if (memberError) throw memberError;
-        members = memberRows || [];
-        currentMember = members.find(m => m.user_id === currentUser.id);
-        if (!currentMember) {
+        const nextMembers = memberRows || [];
+        const userId = currentUser.id;
+        const nextCurrentMember = nextMembers.find(member => member.user_id === userId);
+        if (!nextCurrentMember) {
             throw new Error("This account hasn't been added to the Study Duel yet. Ask Ishan to run the duel_members setup SQL in Supabase.");
-        }
-        if (members.length !== 2) {
-            $("sync-note").textContent = "Waiting for both Study Duel members to be configured.";
-        } else {
-            $("sync-note").textContent = "Your scores update automatically when either of you studies.";
         }
 
         const today = startOfDay(new Date(serverNowMs()));
         const rangeStart = startOfDay(addDays(today, -6));
         const rangeEnd = startOfDay(addDays(today, 1));
-        lastSevenDays = Array.from({ length: 7 }, (_, i) => addDays(rangeStart, i));
+        const nextLastSevenDays = Array.from({ length: 7 }, (_, i) => addDays(rangeStart, i));
 
         const startISO = rangeStart.toISOString();
         const endISO = rangeEnd.toISOString();
         const { data: intervals, error: intervalsError } = await supabase
             .from("study_intervals")
-            .select("user_id,started_at,ended_at")
+            .select("id,session_id,user_id,started_at,ended_at")
             .lt("started_at", endISO)
             .or(`ended_at.is.null,ended_at.gt.${startISO}`);
         if (intervalsError) throw intervalsError;
 
-        dailyTotals = {};
-        activeIntervalsByUser = {};
-        for (const member of members) dailyTotals[member.user_id] = {};
-        const now = serverNowMs();
+        const loadedAt = serverNowMs();
+        const nextDailyTotals = {};
+        const nextActiveIntervalsByUser = {};
+        for (const member of nextMembers) nextDailyTotals[member.user_id] = {};
         for (const interval of intervals || []) {
             const start = new Date(interval.started_at).getTime();
-            const end = interval.ended_at ? new Date(interval.ended_at).getTime() : now;
-            if (!dailyTotals[interval.user_id]) dailyTotals[interval.user_id] = {};
-            if (!interval.ended_at) activeIntervalsByUser[interval.user_id] = interval;
-            for (const date of lastSevenDays) {
+            const end = interval.ended_at ? new Date(interval.ended_at).getTime() : loadedAt;
+            if (!nextDailyTotals[interval.user_id]) nextDailyTotals[interval.user_id] = {};
+            if (!interval.ended_at) nextActiveIntervalsByUser[interval.user_id] = interval;
+            for (const date of nextLastSevenDays) {
                 const dayStart = startOfDay(date).getTime();
                 const dayEnd = startOfDay(addDays(date, 1)).getTime();
                 const overlap = Math.max(0, Math.min(end, dayEnd) - Math.max(start, dayStart));
                 if (overlap > 0) {
                     const key = localDayKey(date);
-                    dailyTotals[interval.user_id][key] = (dailyTotals[interval.user_id][key] || 0) + Math.floor(overlap / 1000);
+                    nextDailyTotals[interval.user_id][key] = (nextDailyTotals[interval.user_id][key] || 0) + Math.floor(overlap / 1000);
                 }
             }
         }
 
-        dashboardSnapshotAt = serverNowMs();
-        const memberIds = members.map(member => member.user_id);
+        const memberIds = nextMembers.map(member => member.user_id);
         let { data: sessionRows, error: sessionError } = await supabase
             .from("study_sessions")
             .select("id,user_id,status,started_at")
@@ -288,115 +355,105 @@
         if (sessionError) {
             const ownSession = await supabase.from("study_sessions")
                 .select("id,user_id,status,started_at")
-                .eq("user_id", currentUser.id)
+                .eq("user_id", userId)
                 .in("status", ["running", "paused"])
                 .maybeSingle();
             if (ownSession.error) throw ownSession.error;
             sessionRows = ownSession.data ? [ownSession.data] : [];
         }
-        sessionsByUser = {};
+        const nextSessionsByUser = {};
         for (const session of sessionRows || []) {
-            if (!sessionsByUser[session.user_id]) sessionsByUser[session.user_id] = session;
+            if (!nextSessionsByUser[session.user_id]) nextSessionsByUser[session.user_id] = session;
         }
-        activeSession = sessionsByUser[currentUser.id] || null;
+        const nextActiveSession = nextSessionsByUser[userId] || null;
+        let nextActiveInterval = null;
 
-        if (activeSession) {
+        if (nextActiveSession) {
             const { data: interval, error: intervalError } = await supabase
                 .from("study_intervals")
                 .select("id,started_at")
-                .eq("session_id", activeSession.id)
-                .eq("user_id", currentUser.id)
+                .eq("session_id", nextActiveSession.id)
+                .eq("user_id", userId)
                 .is("ended_at", null)
                 .maybeSingle();
             if (intervalError) throw intervalError;
-            activeInterval = interval || null;
-        } else {
-            activeInterval = null;
+            nextActiveInterval = interval || null;
         }
+
+        return {
+            userId,
+            members: nextMembers,
+            currentMember: nextCurrentMember,
+            dailyTotals: nextDailyTotals,
+            lastSevenDays: nextLastSevenDays,
+            activeSession: nextActiveSession,
+            activeInterval: nextActiveInterval,
+            activeIntervalsByUser: nextActiveIntervalsByUser,
+            sessionsByUser: nextSessionsByUser,
+            dashboardSnapshotAt: loadedAt,
+        };
+    }
+
+    function commitDashboardSnapshot(snapshot) {
+        members = snapshot.members;
+        currentMember = snapshot.currentMember;
+        dailyTotals = snapshot.dailyTotals;
+        lastSevenDays = snapshot.lastSevenDays;
+        activeSession = snapshot.activeSession;
+        activeInterval = snapshot.activeInterval;
+        activeIntervalsByUser = snapshot.activeIntervalsByUser;
+        sessionsByUser = snapshot.sessionsByUser;
+        dashboardSnapshotAt = snapshot.dashboardSnapshotAt;
+        $("sync-note").textContent = members.length === 2
+            ? "Your scores update automatically when either of you studies."
+            : "Waiting for both Study Duel members to be configured.";
+        hasDashboardSnapshot = true;
+        saveDashboardSnapshot();
         render();
     }
 
-    async function refreshSafely() {
-        if (refreshInFlight) {
-            refreshPending = true;
-            return;
-        }
-        refreshInFlight = true;
-        try {
-            await loadDashboard();
-        } catch (error) {
-            console.error(error);
-            showToast(error.message || "Couldn't refresh the scoreboard.");
-        } finally {
-            refreshInFlight = false;
-            if (refreshPending) {
-                refreshPending = false;
-                queueMicrotask(() => refreshSafely());
+    function refreshSafely() {
+        const version = ++dashboardLoadVersion;
+        const requestedUserId = currentUser?.id;
+        const request = dashboardLoadQueue.then(async () => {
+            if (version !== dashboardLoadVersion || !requestedUserId || currentUser?.id !== requestedUserId) return false;
+            try {
+                const snapshot = await loadDashboardSnapshot();
+                if (version !== dashboardLoadVersion || currentUser?.id !== requestedUserId) return false;
+                commitDashboardSnapshot(snapshot);
+                return true;
+            } catch (error) {
+                if (version === dashboardLoadVersion && currentUser?.id === requestedUserId) {
+                    console.error(error);
+                    if (!navigator.onLine) {
+                        setConnectionStatus("OFFLINE");
+                    } else {
+                        showToast(error.message || "Couldn't refresh the scoreboard.");
+                    }
+                }
+                return false;
             }
-        }
+        });
+        dashboardLoadQueue = request.catch(() => false);
+        return request;
     }
 
     async function startOrPause() {
-        if (busy) return;
+        if (busy || !requireOnline()) return;
         setBusy(true);
         try {
+            await getServerTimestamp();
             if (activeInterval) {
-                const now = await getServerTimestamp();
-                const { error: pauseError } = await supabase.from("study_sessions")
-                    .update({ status: "paused" })
-                    .eq("id", activeSession.id)
-                    .eq("user_id", currentUser.id);
-                if (pauseError) throw pauseError;
-                const { error: closeError } = await supabase.from("study_intervals")
-                    .update({ ended_at: now })
-                    .eq("id", activeInterval.id)
-                    .eq("user_id", currentUser.id);
-                if (closeError) {
-                    await supabase.from("study_sessions")
-                        .update({ status: "running" })
-                        .eq("id", activeSession.id)
-                        .eq("user_id", currentUser.id);
-                    throw closeError;
-                }
+                const { error } = await supabase.rpc("study_duel_pause_session", { p_session_id: activeSession.id });
+                if (error) throw error;
             } else if (activeSession) {
-                const { error: resumeError } = await supabase.from("study_sessions")
-                    .update({ status: "running" })
-                    .eq("id", activeSession.id)
-                    .eq("user_id", currentUser.id);
-                if (resumeError) throw resumeError;
-                const startedAt = await getServerTimestamp();
-                const { error: intervalError } = await supabase.from("study_intervals").insert({
-                    session_id: activeSession.id,
-                    user_id: currentUser.id,
-                    started_at: startedAt
-                });
-                if (intervalError) {
-                    await supabase.from("study_sessions")
-                        .update({ status: "paused" })
-                        .eq("id", activeSession.id)
-                        .eq("user_id", currentUser.id);
-                    throw intervalError;
-                }
+                const { error } = await supabase.rpc("study_duel_resume_session", { p_session_id: activeSession.id });
+                if (error) throw error;
             } else {
-                const startedAt = await getServerTimestamp();
-                const { data: session, error: sessionError } = await supabase.from("study_sessions")
-                    .insert({ user_id: currentUser.id, status: "running", started_at: startedAt })
-                    .select("id,user_id,status,started_at")
-                    .single();
-                if (sessionError) throw sessionError;
-                const { error: intervalError } = await supabase.from("study_intervals").insert({
-                    session_id: session.id,
-                    user_id: currentUser.id,
-                    started_at: startedAt
-                });
-                if (intervalError) {
-                    await supabase.from("study_sessions")
-                        .update({ status: "completed", ended_at: await getServerTimestamp() })
-                        .eq("id", session.id);
-                    throw intervalError;
-                }
+                const { error } = await supabase.rpc("study_duel_start_session");
+                if (error) throw error;
             }
-            await loadDashboard();
+            await refreshSafely();
         } catch (error) {
             console.error(error);
             if (error.code === "23505") {
@@ -412,30 +469,14 @@
     }
 
     async function stopSession() {
-        if (busy || !activeSession) return;
+        if (busy || !activeSession || !requireOnline()) return;
         if (!window.confirm("Stop this study session? Your recorded study time will be kept.")) return;
         setBusy(true);
         try {
-            const now = await getServerTimestamp();
-            const { error: stopError } = await supabase.from("study_sessions")
-                .update({ status: "completed", ended_at: now })
-                .eq("id", activeSession.id)
-                .eq("user_id", currentUser.id);
-            if (stopError) throw stopError;
-            if (activeInterval) {
-                const { error } = await supabase.from("study_intervals")
-                    .update({ ended_at: now })
-                    .eq("id", activeInterval.id)
-                    .eq("user_id", currentUser.id);
-                if (error) {
-                    await supabase.from("study_sessions")
-                        .update({ status: "running", ended_at: null })
-                        .eq("id", activeSession.id)
-                        .eq("user_id", currentUser.id);
-                    throw error;
-                }
-            }
-            await loadDashboard();
+            await getServerTimestamp();
+            const { error } = await supabase.rpc("study_duel_stop_session", { p_session_id: activeSession.id });
+            if (error) throw error;
+            await refreshSafely();
         } catch (error) {
             console.error(error);
             showToast(error.message || "Couldn't stop the session.");
@@ -445,14 +486,239 @@
         }
     }
 
-    function subscribeRealtime() {
-        if (channel) supabase.removeChannel(channel);
-        channel = supabase.channel("study-duel-live")
+    function clearReconnectTimer() {
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+
+    function scheduleRealtimeReconnect() {
+        if (reconnectTimer || !currentUser || !navigator.onLine) return;
+        const baseDelay = Math.min(30_000, 1_000 * (2 ** Math.min(reconnectAttempts, 5)));
+        const jitter = Math.floor(Math.random() * 1_000);
+        reconnectAttempts++;
+        setConnectionStatus("RECONNECTING");
+        reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            subscribeRealtime();
+        }, baseDelay + jitter);
+    }
+
+    async function subscribeRealtime() {
+        clearReconnectTimer();
+        const generation = ++channelGeneration;
+        const previous = channel;
+        channel = null;
+        realtimeConnected = false;
+        if (previous) {
+            try {
+                await supabase.removeChannel(previous);
+            } catch (error) {
+                console.warn("Couldn't remove the previous Realtime channel cleanly.", error);
+            }
+        }
+        if (generation !== channelGeneration || !currentUser || !navigator.onLine) return;
+
+        const nextChannel = supabase.channel("study-duel-live")
             .on("postgres_changes", { event: "*", schema: "public", table: "study_intervals" }, () => refreshSafely())
             .on("postgres_changes", { event: "*", schema: "public", table: "study_sessions" }, () => refreshSafely())
             .subscribe(status => {
-                if (status === "SUBSCRIBED") refreshSafely();
+                if (generation !== channelGeneration) return;
+                if (status === "SUBSCRIBED") {
+                    realtimeConnected = true;
+                    reconnectAttempts = 0;
+                    clearReconnectTimer();
+                    setConnectionStatus("LIVE SYNC", true);
+                    refreshSafely();
+                } else if (["CHANNEL_ERROR", "TIMED_OUT", "CLOSED"].includes(status)) {
+                    realtimeConnected = false;
+                    scheduleRealtimeReconnect();
+                }
             });
+        channel = nextChannel;
+    }
+
+    function stopRealtime() {
+        channelGeneration++;
+        clearReconnectTimer();
+        realtimeConnected = false;
+        const previous = channel;
+        channel = null;
+        if (previous) {
+            supabase.removeChannel(previous).catch(error => {
+                console.warn("Couldn't close the Realtime channel cleanly.", error);
+            });
+        }
+    }
+
+    function invalidateDashboardLoads() {
+        dashboardLoadVersion++;
+    }
+
+    async function registerServiceWorker() {
+        if (!("serviceWorker" in navigator)) throw new Error("Service workers aren't supported in this browser.");
+        serviceWorkerRegistration = await navigator.serviceWorker.register("./sw.js", { scope: "./" });
+        return navigator.serviceWorker.ready;
+    }
+
+    function notificationSupportMessage() {
+        if (!window.isSecureContext) return "Push notifications require HTTPS (or localhost while testing).";
+        if (!("Notification" in window) || !("PushManager" in window) || !("serviceWorker" in navigator)) {
+            return "Push notifications aren't supported by this browser.";
+        }
+        if (!cfg.vapidPublicKey || cfg.vapidPublicKey.includes("PASTE_")) {
+            return "Add the public VAPID key to config.js after configuring the push sender.";
+        }
+        if (Notification.permission === "denied") {
+            return "Notifications are blocked in browser settings. Allow them there, then return here.";
+        }
+        return "This device can notify you when your partner starts or pauses studying.";
+    }
+
+    async function refreshNotificationControl() {
+        const button = $("notification-toggle");
+        const status = $("notification-status");
+        if (!button || !status) return;
+        const browserSupported = window.isSecureContext && "Notification" in window &&
+            "PushManager" in window && "serviceWorker" in navigator;
+        if (!browserSupported) {
+            button.disabled = true;
+            status.textContent = notificationSupportMessage();
+            return;
+        }
+        try {
+            const registration = serviceWorkerRegistration || await registerServiceWorker();
+            const subscription = await registration.pushManager.getSubscription();
+            if (subscription) {
+                button.textContent = "Disable on this device";
+                button.disabled = !currentUser;
+                status.textContent = Notification.permission === "denied"
+                    ? "Browser permission is blocked. You can still remove this device's saved subscription."
+                    : "Notifications are enabled on this device for your partner's starts and pauses.";
+                return;
+            }
+            button.textContent = "Enable notifications";
+            status.textContent = notificationSupportMessage();
+            button.disabled = !currentUser || !cfg.vapidPublicKey ||
+                cfg.vapidPublicKey.includes("PASTE_") || Notification.permission === "denied";
+        } catch (error) {
+            button.disabled = true;
+            status.textContent = error.message || "Couldn't prepare push notifications on this device.";
+        }
+    }
+
+    function base64UrlToUint8Array(value) {
+        const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
+        const padded = normalized + "=".repeat((4 - normalized.length % 4) % 4);
+        return Uint8Array.from(atob(padded), char => char.charCodeAt(0));
+    }
+
+    async function togglePushNotifications() {
+        if (!currentUser) return;
+        const button = $("notification-toggle");
+        button.disabled = true;
+        try {
+            const registration = serviceWorkerRegistration || await registerServiceWorker();
+            const existing = await registration.pushManager.getSubscription();
+            if (existing) {
+                const { error } = await supabase.from("study_duel_push_subscriptions")
+                    .delete()
+                    .eq("user_id", currentUser.id)
+                    .eq("endpoint", existing.endpoint);
+                if (error) throw error;
+                await existing.unsubscribe();
+                showToast("Notifications disabled on this device.");
+            } else {
+                if (Notification.permission === "default") {
+                    const permission = await Notification.requestPermission();
+                    if (permission !== "granted") {
+                        await refreshNotificationControl();
+                        return;
+                    }
+                }
+                const subscription = await registration.pushManager.subscribe({
+                    userVisibleOnly: true,
+                    applicationServerKey: base64UrlToUint8Array(cfg.vapidPublicKey),
+                });
+                const keys = subscription.toJSON().keys || {};
+                if (!keys.p256dh || !keys.auth) {
+                    await subscription.unsubscribe();
+                    throw new Error("This browser didn't return valid push subscription keys.");
+                }
+                const { error } = await supabase.from("study_duel_push_subscriptions").upsert({
+                    user_id: currentUser.id,
+                    endpoint: subscription.endpoint,
+                    p256dh: keys.p256dh,
+                    auth_key: keys.auth,
+                    updated_at: new Date().toISOString(),
+                }, { onConflict: "endpoint" });
+                if (error) {
+                    await subscription.unsubscribe();
+                    throw error;
+                }
+                showToast("Notifications enabled on this device.");
+            }
+        } catch (error) {
+            console.error(error);
+            showToast(error.message || "Couldn't update notification settings.");
+        } finally {
+            await refreshNotificationControl();
+        }
+    }
+
+    async function removeThisDevicePushSubscription() {
+        if (!currentUser || !serviceWorkerRegistration) return;
+        try {
+            const subscription = await serviceWorkerRegistration.pushManager.getSubscription();
+            if (!subscription) return;
+            if (!navigator.onLine) {
+                await subscription.unsubscribe();
+                return;
+            }
+            const { error } = await supabase.from("study_duel_push_subscriptions")
+                .delete()
+                .eq("user_id", currentUser.id)
+                .eq("endpoint", subscription.endpoint);
+            if (!error) await subscription.unsubscribe();
+        } catch (error) {
+            console.warn("Couldn't disable push for this device during sign-out.", error);
+        }
+    }
+
+    async function refreshOnForeground(forceReconnect = false) {
+        if (!currentUser) return;
+        if (!navigator.onLine) {
+            setConnectionStatus("OFFLINE");
+            return;
+        }
+        setConnectionStatus("SYNCING");
+        try {
+            const { data, error } = await supabase.auth.getSession();
+            if (error) console.warn("Couldn't refresh the saved sign-in state.", error);
+            else if (!data.session) {
+                const expiredUserId = currentUser.id;
+                stopRealtime();
+                currentUser = null;
+                currentMember = null;
+                hasDashboardSnapshot = false;
+                activeSession = null;
+                activeInterval = null;
+                activeIntervalsByUser = {};
+                sessionsByUser = {};
+                try {
+                    localStorage.removeItem(dashboardSnapshotStorageKey(expiredUserId));
+                } catch (error) {
+                    console.warn("Couldn't clear the expired user's cached dashboard.", error);
+                }
+                showLogin("Your sign-in expired. Please sign in again.");
+                return;
+            }
+        } catch (error) {
+            console.warn("Couldn't refresh the saved sign-in state.", error);
+        }
+        const refreshed = await refreshSafely();
+        if (refreshed) showApp();
+        await refreshNotificationControl();
+        if (forceReconnect || !realtimeConnected) await subscribeRealtime();
     }
 
     async function signIn(event) {
@@ -476,26 +742,42 @@
 
     async function initializeSignedInUser() {
         try {
-            await loadDashboard();
+            const refreshed = await refreshSafely();
+            if (!refreshed) throw new Error("Couldn't load your Study Duel dashboard. Check your connection and try again.");
             showApp();
-            subscribeRealtime();
+            await subscribeRealtime();
+            await refreshNotificationControl();
         } catch (error) {
             console.error(error);
-            await supabase.auth.signOut();
-            currentUser = null;
-            showLogin(error.message || "Couldn't load your Study Duel account.");
+            if (restoreDashboardSnapshot()) {
+                showApp();
+                if (navigator.onLine) await subscribeRealtime();
+                await refreshNotificationControl();
+            } else {
+                showLogin(navigator.onLine
+                    ? error.message || "Couldn't load your Study Duel account."
+                    : "Offline and no saved dashboard is available yet. Connect and reload.");
+            }
         }
     }
 
     async function signOut() {
-        if (channel) {
-            await supabase.removeChannel(channel);
-            channel = null;
-        }
+        const signedOutUserId = currentUser?.id;
+        invalidateDashboardLoads();
+        await removeThisDevicePushSubscription();
+        stopRealtime();
         const { error } = await supabase.auth.signOut();
         if (error) showToast(error.message);
+        if (signedOutUserId) {
+            try {
+                localStorage.removeItem(dashboardSnapshotStorageKey(signedOutUserId));
+            } catch (storageError) {
+                console.warn("Couldn't clear the cached dashboard on sign-out.", storageError);
+            }
+        }
         currentUser = null;
         currentMember = null;
+        hasDashboardSnapshot = false;
         activeSession = null;
         activeInterval = null;
         activeIntervalsByUser = {};
@@ -520,6 +802,15 @@
         $("toggle-button").addEventListener("click", startOrPause);
         $("stop-button").addEventListener("click", stopSession);
         $("signout-button").addEventListener("click", signOut);
+        $("notification-toggle").addEventListener("click", togglePushNotifications);
+
+        registerServiceWorker()
+            .then(refreshNotificationControl)
+            .catch(error => {
+                console.warn("Service worker registration failed.", error);
+                $("notification-status").textContent = error.message;
+                $("notification-toggle").disabled = true;
+            });
 
         supabase.auth.getSession().then(async ({ data, error }) => {
             if (error) {
@@ -535,12 +826,18 @@
         });
         supabase.auth.onAuthStateChange((event, session) => {
             if (event === "SIGNED_OUT") {
-                if (channel) {
-                    supabase.removeChannel(channel);
-                    channel = null;
+                invalidateDashboardLoads();
+                if (currentUser) {
+                    try {
+                        localStorage.removeItem(dashboardSnapshotStorageKey(currentUser.id));
+                    } catch (error) {
+                        console.warn("Couldn't clear the cached dashboard on sign-out.", error);
+                    }
                 }
+                stopRealtime();
                 currentUser = null;
                 currentMember = null;
+                hasDashboardSnapshot = false;
                 activeSession = null;
                 activeInterval = null;
                 activeIntervalsByUser = {};
@@ -549,11 +846,16 @@
             }
         });
         document.addEventListener("visibilitychange", () => {
-            if (!document.hidden && currentUser) refreshSafely();
+            if (!document.hidden && currentUser) refreshOnForeground(true);
         });
         window.addEventListener("online", () => {
-            if (currentUser) refreshSafely();
+            if (currentUser) refreshOnForeground(true);
         });
+        window.addEventListener("offline", () => setConnectionStatus("OFFLINE"));
+        window.addEventListener("pageshow", () => {
+            if (currentUser) refreshOnForeground(true);
+        });
+        window.addEventListener("pagehide", clearReconnectTimer);
         setInterval(() => {
             if (currentUser) {
                 render();

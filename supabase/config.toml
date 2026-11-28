@@ -1,0 +1,2 @@
+[functions.send-study-notification]
+verify_jwt = false

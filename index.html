@@ -3,7 +3,7 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
-    <meta name="theme-color" content="#101510">
+    <meta name="theme-color" content="#101116">
     <meta name="description" content="A private study competition for two">
     <title>Study Duel</title>
     <link rel="icon" type="image/svg+xml" href="./icon.svg">
@@ -35,7 +35,7 @@
                 <div class="tagline">A little competition. A lot of progress.</div>
             </div>
             <div class="top-actions">
-                <span class="local-pill">LIVE SYNC</span>
+                <span class="local-pill" id="connection-status">CONNECTING</span>
                 <button class="signout-button" id="signout-button" type="button">Sign out</button>
             </div>
         </header>
@@ -99,6 +99,14 @@
         <section class="history-section">
             <div class="heading"><div><p class="eyebrow">YOUR RECENT DAYS</p><h2>History</h2></div><span class="date">Daily totals</span></div>
             <div class="history" id="history-list"><div class="empty">Loading your study history…</div></div>
+        </section>
+        <section class="notification-settings" aria-labelledby="notification-heading">
+            <div class="heading">
+                <div><p class="eyebrow">STAY IN THE LOOP</p><h2 id="notification-heading">Partner notifications</h2></div>
+            </div>
+            <p class="notification-copy">With permission, this device can show a notification when your partner starts or pauses studying, even when Study Duel is closed.</p>
+            <button id="notification-toggle" type="button">Enable notifications</button>
+            <p class="notification-status" id="notification-status" role="status">Notifications are off on this device.</p>
         </section>
         <footer>Made for two people working towards something. <span>♡</span></footer>
     </main>
