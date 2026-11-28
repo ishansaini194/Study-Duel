@@ -197,6 +197,31 @@
         return false;
     }
 
+    async function runDashboardQuery(operation, query) {
+        const reportError = error => console.error("Study Duel dashboard query failed.", {
+            operation,
+            userId: currentUser?.id || null,
+            hasSignedInUser: !!currentUser?.id,
+            error: {
+                name: error?.name,
+                code: error?.code,
+                message: error?.message || String(error),
+                details: error?.details,
+                hint: error?.hint,
+                status: error?.status,
+            },
+        });
+
+        try {
+            const result = await query;
+            if (result.error) reportError(result.error);
+            return result;
+        } catch (error) {
+            reportError(error);
+            throw error;
+        }
+    }
+
     function getTodaySeconds(userId) {
         const today = localDayKey();
         const recorded = dailyTotals[userId]?.[today] || 0;
@@ -306,8 +331,10 @@
 
     async function loadDashboardSnapshot() {
         syncServerClock();
-        const { data: memberRows, error: memberError } = await supabase
-            .from("duel_members").select("user_id,display_name").order("joined_at");
+        const { data: memberRows, error: memberError } = await runDashboardQuery(
+            "duel_members SELECT (ordered by joined_at)",
+            supabase.from("duel_members").select("user_id,display_name").order("joined_at"),
+        );
         if (memberError) throw memberError;
         const nextMembers = memberRows || [];
         const userId = currentUser.id;
@@ -323,11 +350,13 @@
 
         const startISO = rangeStart.toISOString();
         const endISO = rangeEnd.toISOString();
-        const { data: intervals, error: intervalsError } = await supabase
-            .from("study_intervals")
-            .select("id,session_id,user_id,started_at,ended_at")
-            .lt("started_at", endISO)
-            .or(`ended_at.is.null,ended_at.gt.${startISO}`);
+        const { data: intervals, error: intervalsError } = await runDashboardQuery(
+            "study_intervals SELECT (7-day activity range)",
+            supabase.from("study_intervals")
+                .select("id,session_id,user_id,started_at,ended_at")
+                .lt("started_at", endISO)
+                .or(`ended_at.is.null,ended_at.gt.${startISO}`),
+        );
         if (intervalsError) throw intervalsError;
 
         const loadedAt = serverNowMs();
@@ -351,18 +380,23 @@
         }
 
         const memberIds = nextMembers.map(member => member.user_id);
-        let { data: sessionRows, error: sessionError } = await supabase
-            .from("study_sessions")
-            .select("id,user_id,status,started_at")
-            .in("user_id", memberIds)
-            .in("status", ["running", "paused"])
-            .order("started_at", { ascending: false });
-        if (sessionError) {
-            const ownSession = await supabase.from("study_sessions")
+        let { data: sessionRows, error: sessionError } = await runDashboardQuery(
+            "study_sessions SELECT (active sessions for duel members)",
+            supabase.from("study_sessions")
                 .select("id,user_id,status,started_at")
-                .eq("user_id", userId)
+                .in("user_id", memberIds)
                 .in("status", ["running", "paused"])
-                .maybeSingle();
+                .order("started_at", { ascending: false }),
+        );
+        if (sessionError) {
+            const ownSession = await runDashboardQuery(
+                "study_sessions SELECT (current user's active session fallback)",
+                supabase.from("study_sessions")
+                    .select("id,user_id,status,started_at")
+                    .eq("user_id", userId)
+                    .in("status", ["running", "paused"])
+                    .maybeSingle(),
+            );
             if (ownSession.error) throw ownSession.error;
             sessionRows = ownSession.data ? [ownSession.data] : [];
         }
@@ -374,13 +408,15 @@
         let nextActiveInterval = null;
 
         if (nextActiveSession) {
-            const { data: interval, error: intervalError } = await supabase
-                .from("study_intervals")
-                .select("id,started_at")
-                .eq("session_id", nextActiveSession.id)
-                .eq("user_id", userId)
-                .is("ended_at", null)
-                .maybeSingle();
+            const { data: interval, error: intervalError } = await runDashboardQuery(
+                "study_intervals SELECT (open interval for current active session)",
+                supabase.from("study_intervals")
+                    .select("id,started_at")
+                    .eq("session_id", nextActiveSession.id)
+                    .eq("user_id", userId)
+                    .is("ended_at", null)
+                    .maybeSingle(),
+            );
             if (intervalError) throw intervalError;
             nextActiveInterval = interval || null;
         }

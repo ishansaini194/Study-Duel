@@ -1,4 +1,4 @@
-const CACHE = "study-duel-v5";
+const CACHE = "study-duel-v6";
 const SUPABASE_SDK_URL = "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2";
 const FILES = [
     "./",
